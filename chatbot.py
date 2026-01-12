@@ -1,13 +1,11 @@
-# chatbot.py
-
-import os
-from langchain_community.embeddings import HuggingFaceBgeEmbeddings
-from langchain_community.vectorstores import Qdrant
+import streamlit as st
+from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_ollama import ChatOllama
 from qdrant_client import QdrantClient
-from langchain import PromptTemplate
-from langchain.chains import RetrievalQA
-import streamlit as st
+from langchain_qdrant import QdrantVectorStore
+from langchain_core.prompts import PromptTemplate
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.runnables import RunnablePassthrough
 
 class ChatbotManager:
     def __init__(
@@ -15,23 +13,11 @@ class ChatbotManager:
         model_name: str = "BAAI/bge-small-en",
         device: str = "cpu",
         encode_kwargs: dict = {"normalize_embeddings": True},
-        llm_model: str = "llama3.2:3b",
+        llm_model: str = "llama3.2",  # ✅ FIXED: Changed from "llama3.2:3b" to "llama3.2"
         llm_temperature: float = 0.7,
         qdrant_url: str = "http://localhost:6333",
         collection_name: str = "vector_db",
     ):
-        """
-        Initializes the ChatbotManager with embedding models, LLM, and vector store.
-
-        Args:
-            model_name (str): The HuggingFace model name for embeddings.
-            device (str): The device to run the model on ('cpu' or 'cuda').
-            encode_kwargs (dict): Additional keyword arguments for encoding.
-            llm_model (str): The local LLM model name for ChatOllama.
-            llm_temperature (float): Temperature setting for the LLM.
-            qdrant_url (str): The URL for the Qdrant instance.
-            collection_name (str): The name of the Qdrant collection.
-        """
         self.model_name = model_name
         self.device = device
         self.encode_kwargs = encode_kwargs
@@ -40,21 +26,48 @@ class ChatbotManager:
         self.qdrant_url = qdrant_url
         self.collection_name = collection_name
 
-        # Initialize Embeddings
-        self.embeddings = HuggingFaceBgeEmbeddings(
+        # 1. Initialize Embeddings
+        self.embeddings = HuggingFaceEmbeddings(
             model_name=self.model_name,
             model_kwargs={"device": self.device},
             encode_kwargs=self.encode_kwargs,
         )
 
-        # Initialize Local LLM
+        # 2. Initialize LLM
         self.llm = ChatOllama(
             model=self.llm_model,
             temperature=self.llm_temperature,
-            # Add other parameters if needed
         )
 
-        # Define the prompt template
+        # 3. Initialize Vector DB
+        try:
+            client = QdrantClient(url=self.qdrant_url, prefer_grpc=False)
+            
+            # Verify collection exists
+            collections = client.get_collections()
+            collection_names = [c.name for c in collections.collections]
+
+            if self.collection_name not in collection_names:
+                st.error(f"⚠️ Collection '{self.collection_name}' not found. Please create embeddings first.")
+                self.db = None
+                self.chain = None
+                return
+
+            # Use QdrantVectorStore from langchain-qdrant
+            self.db = QdrantVectorStore.from_existing_collection(
+                embedding=self.embeddings,
+                collection_name=self.collection_name,
+                url=self.qdrant_url,
+                prefer_grpc=False
+            )
+
+        except Exception as e:
+            st.error(f"❌ Connection Error: {e}")
+            self.db = None
+            self.chain = None
+            return
+
+        # 4. Set up the Chain
         self.prompt_template = """Use the following pieces of information to answer the user's question.
 If you don't know the answer, just say that you don't know, don't try to make up an answer.
 
@@ -64,54 +77,30 @@ Question: {question}
 Only return the helpful answer. Answer must be detailed and well explained.
 Helpful answer:
 """
-
-        # Initialize Qdrant client
-        self.client = QdrantClient(
-            url=self.qdrant_url, prefer_grpc=False
-        )
-
-        # Initialize the Qdrant vector store
-        self.db = Qdrant(
-            client=self.client,
-            embeddings=self.embeddings,
-            collection_name=self.collection_name
-        )
-
-        # Initialize the prompt
+        
         self.prompt = PromptTemplate(
             template=self.prompt_template,
             input_variables=['context', 'question']
         )
 
-        # Initialize the retriever
-        self.retriever = self.db.as_retriever(search_kwargs={"k": 1})
+        # Create Retriever
+        self.retriever = self.db.as_retriever(search_kwargs={"k": 3})
 
-        # Define chain type kwargs
-        self.chain_type_kwargs = {"prompt": self.prompt}
-
-        # Initialize the RetrievalQA chain with return_source_documents=False
-        self.qa = RetrievalQA.from_chain_type(
-            llm=self.llm,
-            chain_type="stuff",
-            retriever=self.retriever,
-            return_source_documents=False,  # Set to False to return only 'result'
-            chain_type_kwargs=self.chain_type_kwargs,
-            verbose=False
+        # Create RAG Chain
+        self.chain = (
+            {"context": self.retriever | (lambda docs: "\n\n".join(doc.page_content for doc in docs)),
+             "question": RunnablePassthrough()}
+            | self.prompt
+            | self.llm
+            | StrOutputParser()
         )
 
     def get_response(self, query: str) -> str:
-        """
-        Processes the user's query and returns the chatbot's response.
-
-        Args:
-            query (str): The user's input question.
-
-        Returns:
-            str: The chatbot's response.
-        """
+        if not self.db or not self.chain:
+            return "⚠️ Database not initialized. Please create embeddings first."
+        
         try:
-            response = self.qa.run(query)
-            return response  # 'response' is now a string containing only the 'result'
+            return self.chain.invoke(query)
         except Exception as e:
-            st.error(f"⚠️ An error occurred while processing your request: {e}")
-            return "⚠️ Sorry, I couldn't process your request at the moment."
+            st.error(f"⚠️ Chat error: {str(e)}")
+            return "⚠️ Error processing your question. Ensure Docker is running."

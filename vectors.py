@@ -1,11 +1,11 @@
-# vectors.py
-
 import os
-import base64
 from langchain_community.document_loaders import UnstructuredPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.embeddings import HuggingFaceBgeEmbeddings
-from langchain_community.vectorstores import Qdrant
+from langchain_huggingface import HuggingFaceEmbeddings
+from qdrant_client import QdrantClient
+# ✅ NEW: Import from the official separate package
+from langchain_qdrant import QdrantVectorStore
+import streamlit as st
 
 class EmbeddingsManager:
     def __init__(
@@ -16,65 +16,58 @@ class EmbeddingsManager:
         qdrant_url: str = "http://localhost:6333",
         collection_name: str = "vector_db",
     ):
-        """
-        Initializes the EmbeddingsManager with the specified model and Qdrant settings.
-
-        Args:
-            model_name (str): The HuggingFace model name for embeddings.
-            device (str): The device to run the model on ('cpu' or 'cuda').
-            encode_kwargs (dict): Additional keyword arguments for encoding.
-            qdrant_url (str): The URL for the Qdrant instance.
-            collection_name (str): The name of the Qdrant collection.
-        """
         self.model_name = model_name
         self.device = device
         self.encode_kwargs = encode_kwargs
         self.qdrant_url = qdrant_url
         self.collection_name = collection_name
 
-        self.embeddings = HuggingFaceBgeEmbeddings(
+        self.embeddings = HuggingFaceEmbeddings(
             model_name=self.model_name,
             model_kwargs={"device": self.device},
             encode_kwargs=self.encode_kwargs,
         )
+        
+        self.client = QdrantClient(url=self.qdrant_url, prefer_grpc=False)
 
     def create_embeddings(self, pdf_path: str):
-        """
-        Processes the PDF, creates embeddings, and stores them in Qdrant.
-
-        Args:
-            pdf_path (str): The file path to the PDF document.
-
-        Returns:
-            str: Success message upon completion.
-        """
         if not os.path.exists(pdf_path):
             raise FileNotFoundError(f"The file {pdf_path} does not exist.")
 
-        # Load and preprocess the document
+        # Load and split PDF
         loader = UnstructuredPDFLoader(pdf_path)
         docs = loader.load()
-        if not docs:
-            raise ValueError("No documents were loaded from the PDF.")
-
-        text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=1000, chunk_overlap=250
-        )
+        text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=250)
         splits = text_splitter.split_documents(docs)
+
         if not splits:
-            raise ValueError("No text chunks were created from the documents.")
+            raise ValueError("No text chunks created from PDF.")
 
-        # Create and store embeddings in Qdrant
         try:
-            qdrant = Qdrant.from_documents(
-                splits,
-                self.embeddings,
-                url=self.qdrant_url,
-                prefer_grpc=False,
+            # Check if collection exists, create if not
+            collections = self.client.get_collections()
+            collection_names = [c.name for c in collections.collections]
+            
+            if self.collection_name not in collection_names:
+                # Create collection with correct dimensions
+                dim = len(self.embeddings.embed_query("test"))
+                self.client.create_collection(
+                    collection_name=self.collection_name,
+                    vectors_config={"size": dim, "distance": "Cosine"}
+                )
+                if 'st' in globals():
+                    st.success(f"✅ Created collection '{self.collection_name}'")
+
+            # ✅ FIXED: Use QdrantVectorStore from langchain_qdrant
+            # Note: The argument is now 'embedding' (singular), not 'embeddings'
+            qdrant = QdrantVectorStore(
+                client=self.client,
                 collection_name=self.collection_name,
+                embedding=self.embeddings,
             )
+            qdrant.add_documents(splits)
+            
         except Exception as e:
-            raise ConnectionError(f"Failed to connect to Qdrant: {e}")
+            raise ConnectionError(f"Qdrant error: {str(e)}")
 
-        return "✅ Vector DB Successfully Created and Stored in Qdrant!"
-
+        return "✅ Vector embeddings successfully stored in Qdrant!"
